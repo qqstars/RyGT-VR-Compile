@@ -1,0 +1,54 @@
+name: Build RyGT VR renderer
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 180
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Fetch RyGT (same commit as the 12-24 release) and OpenXR SDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git config --global core.longpaths true
+          git init C:/r
+          git -C C:/r remote add origin https://github.com/RyGT-Team/RyGT.git
+          git -C C:/r fetch --depth=1 origin 92e3fb93d131de87e39b19e09dbbfc982d5fda1b
+          if ($LASTEXITCODE) { throw 'RyGT fetch failed' }
+          git -C C:/r checkout --detach FETCH_HEAD
+          if ($LASTEXITCODE) { throw 'RyGT checkout failed' }
+          git clone --depth=1 --branch release-1.1.65 https://github.com/KhronosGroup/OpenXR-SDK C:/openxr
+          if ($LASTEXITCODE) { throw 'OpenXR clone failed' }
+
+      - name: Build renderer with OpenXR
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-Location C:/r
+          $script = 'ci/build-windows.ps1'
+          $old = "'-DSHADGT_RYTY_GPU=ON',"
+          $new = "'-DSHADGT_RYTY_GPU=ON','-DRYGT_OPENXR_SDK=C:/openxr',"
+          $text = Get-Content -Raw $script
+          if (!$text.Contains($old)) { throw 'Build script changed; cannot add the OpenXR option' }
+          Set-Content $script $text.Replace($old, $new)
+          . ./ci/setup-hosted-windows.ps1
+          & ./ci/build-windows.ps1 -Target Renderer -Flavor Release
+
+      - name: Check that VR code is in the file
+        shell: pwsh
+        run: |
+          $file = 'C:/r/artifacts/renderer/libSceVideoOut.prx'
+          if (!(Select-String -LiteralPath $file -Pattern 'xrWaitFrame' -SimpleMatch -Quiet)) { throw 'VR code is missing' }
+          Get-FileHash $file -Algorithm SHA256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rygt-vr-renderer
+          path: C:/r/artifacts/renderer/libSceVideoOut.prx
+          if-no-files-found: error
