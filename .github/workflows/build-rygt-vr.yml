@@ -1,6 +1,12 @@
 name: Build RyGT VR renderer
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'RyGT release tag, e.g. rygt-2026-12-24 (empty = latest release)'
+        type: string
+        required: false
+        default: ''
 permissions:
   contents: read
 jobs:
@@ -12,14 +18,30 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Fetch RyGT (same commit as the 12-24 release) and OpenXR SDK
+      - name: Find the RyGT version
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WANTED: ${{ inputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = "$env:WANTED".Trim()
+          if (!$tag) {
+            $tag = gh api repos/RyGT-Team/RyGT/releases/latest --jq .tag_name
+            if ($LASTEXITCODE -or !$tag) { throw 'Cannot read the latest release' }
+          }
+          if ($tag -notmatch '^[A-Za-z0-9._-]+$') { throw "Unexpected tag name: $tag" }
+          Write-Host "Building RyGT $tag"
+          "RYGT_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Fetch RyGT and OpenXR SDK
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           git config --global core.longpaths true
           git init C:/r
           git -C C:/r remote add origin https://github.com/RyGT-Team/RyGT.git
-          git -C C:/r fetch --depth=1 origin 92e3fb93d131de87e39b19e09dbbfc982d5fda1b
+          git -C C:/r fetch --depth=1 origin "refs/tags/$env:RYGT_TAG"
           if ($LASTEXITCODE) { throw 'RyGT fetch failed' }
           git -C C:/r checkout --detach FETCH_HEAD
           if ($LASTEXITCODE) { throw 'RyGT checkout failed' }
@@ -40,15 +62,24 @@ jobs:
           . ./ci/setup-hosted-windows.ps1
           & ./ci/build-windows.ps1 -Target Renderer -Flavor Release
 
-      - name: Check that VR code is in the file
+      - name: Check the VR code and collect the output
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           $file = 'C:/r/artifacts/renderer/libSceVideoOut.prx'
           if (!(Select-String -LiteralPath $file -Pattern 'xrWaitFrame' -SimpleMatch -Quiet)) { throw 'VR code is missing' }
-          Get-FileHash $file -Algorithm SHA256
+          $dir = "C:/out/$env:RYGT_TAG"
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Copy-Item $file $dir
+          @(
+            "version: $env:RYGT_TAG"
+            "commit: $(git -C C:/r rev-parse HEAD)"
+            "sha256: $((Get-FileHash $file -Algorithm SHA256).Hash)"
+          ) | Set-Content "$dir/BUILD-INFO.txt"
+          Get-Content "$dir/BUILD-INFO.txt"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: rygt-vr-renderer
-          path: C:/r/artifacts/renderer/libSceVideoOut.prx
+          name: rygt-vr-renderer-${{ env.RYGT_TAG }}
+          path: C:/out
           if-no-files-found: error
