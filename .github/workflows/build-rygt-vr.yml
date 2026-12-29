@@ -8,7 +8,7 @@ on:
         required: false
         default: ''
 permissions:
-  contents: read
+  contents: write
 jobs:
   build:
     runs-on: windows-2022
@@ -83,3 +83,21 @@ jobs:
           name: rygt-vr-renderer-${{ env.RYGT_TAG }}
           path: C:/out
           if-no-files-found: error
+
+      - name: Publish to this repository's Releases
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $release = "$env:RYGT_TAG-vr"
+          $repo = $env:GITHUB_REPOSITORY
+          $files = @("C:/out/$env:RYGT_TAG/libSceVideoOut.prx", "C:/out/$env:RYGT_TAG/BUILD-INFO.txt")
+          gh release view $release --repo $repo *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $release @files --repo $repo --clobber
+          } else {
+            $notes = "libSceVideoOut.prx with VR, built from https://github.com/RyGT-Team/RyGT/tree/$env:RYGT_TAG"
+            gh release create $release @files --repo $repo --title "RyGT VR $env:RYGT_TAG" --notes $notes
+          }
+          if ($LASTEXITCODE) { throw 'Publishing the release failed' }
