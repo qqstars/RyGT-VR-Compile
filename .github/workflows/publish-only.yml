@@ -1,0 +1,24 @@
+name: Publish existing build
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 'ID of the successful build run'
+        required: true
+      tag:
+        description: 'Release tag, e.g. rygt-2026-12-24-vr'
+        required: true
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --dir out
+          find out -type f -print0 | xargs -0 sh -c 'gh release create "$TAG" "$@" --repo "$GITHUB_REPOSITORY" --title "$TAG"' _
