@@ -48,6 +48,57 @@ jobs:
           git clone --depth=1 --branch release-1.1.65 https://github.com/KhronosGroup/OpenXR-SDK C:/openxr
           if ($LASTEXITCODE) { throw 'OpenXR clone failed' }
 
+      - name: Patch the wide views for quad views
+        shell: python
+        run: |
+          path = 'C:/r/renderer/ryty_gpu/ryty_vr.cpp'
+          text = open(path, encoding='utf-8').read()
+
+          def patch(old, new):
+              global text
+              found = text.count(old)
+              if found != 1:
+                  raise SystemExit(f'Source changed, patch not applied ({found} matches): {old!r}')
+              text = text.replace(old, new)
+
+          # 1. Keep the runtime's own field of view next to the widened one.
+          patch('    std::array<XrFovf, 2> fov{};\n    XrPosef head',
+                '    std::array<XrFovf, 2> fov{};\n    std::array<XrFovf, 2> own{};\n    XrPosef head')
+          patch('views.fov[eye] = located[eye].fov;\n',
+                'views.fov[eye] = located[eye].fov;\n            views.own[eye] = located[eye].fov;\n')
+
+          # 2. With four views, hand over only the part of each wide picture the runtime asked for.
+          marker = '        if (layer_count != 0 && counter_on && counter_chain.filled'
+          cut = '''        if (g_four_views && stereo.viewCount == 4) {
+                      for (u32 eye = 0; eye < 2; ++eye) {
+                          auto& view = eyes[eye];
+                          const float from = std::tan(view.fov.angleLeft);
+                          const float span = std::tan(view.fov.angleRight) - from;
+                          const float width = static_cast<float>(view.subImage.imageRect.extent.width);
+                          const auto pixel = [&](float angle) {
+                              return static_cast<s32>(std::lround(std::clamp((std::tan(angle) - from) / span, 0.0f, 1.0f) * width));
+                          };
+                          const s32 x0 = pixel(seen.own[eye].angleLeft), x1 = pixel(seen.own[eye].angleRight);
+                          if (span <= 0.0f || x1 <= x0) {
+                              continue;
+                          }
+                          view.subImage.imageRect.offset.x = x0;
+                          view.subImage.imageRect.extent.width = x1 - x0;
+                          view.fov.angleLeft = std::atan(from + span * static_cast<float>(x0) / width);
+                          view.fov.angleRight = std::atan(from + span * static_cast<float>(x1) / width);
+                          static std::array<bool, 2> told{};
+                          if (!told[eye]) {
+                              told[eye] = true;
+                              Log("quad fov fix: eye %u wide view pixels %d to %d, tangents %.3f %.3f", eye, int(x0), int(x1),
+                                  std::tan(view.fov.angleLeft), std::tan(view.fov.angleRight));
+                          }
+                      }
+                  }
+          '''
+          patch(marker, cut + marker)
+          open(path, 'w', encoding='utf-8').write(text)
+          print('Patch applied')
+
       - name: Build renderer with OpenXR
         shell: pwsh
         run: |
@@ -74,13 +125,14 @@ jobs:
           @(
             "version: $env:RYGT_TAG"
             "commit: $(git -C C:/r rev-parse HEAD)"
+            "patch: quad view wide FOV fix"
             "sha256: $((Get-FileHash $file -Algorithm SHA256).Hash)"
           ) | Set-Content "$dir/BUILD-INFO.txt"
           Get-Content "$dir/BUILD-INFO.txt"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: rygt-vr-renderer-${{ env.RYGT_TAG }}
+          name: rygt-vr-quadfix-${{ env.RYGT_TAG }}
           path: C:/out
           if-no-files-found: error
 
@@ -90,14 +142,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $release = "$env:RYGT_TAG-vr"
+          $release = "$env:RYGT_TAG-vr-quadfix"
           $repo = $env:GITHUB_REPOSITORY
           $files = @("C:/out/$env:RYGT_TAG/libSceVideoOut.prx", "C:/out/$env:RYGT_TAG/BUILD-INFO.txt")
           gh release view $release --repo $repo *> $null
           if ($LASTEXITCODE -eq 0) {
             gh release upload $release @files --repo $repo --clobber
           } else {
-            $notes = "libSceVideoOut.prx with VR, built from https://github.com/RyGT-Team/RyGT/tree/$env:RYGT_TAG"
-            gh release create $release @files --repo $repo --title "RyGT VR $env:RYGT_TAG" --notes $notes
+            $notes = "libSceVideoOut.prx with VR and the quad view FOV patch, built from https://github.com/RyGT-Team/RyGT/tree/$env:RYGT_TAG"
+            gh release create $release @files --repo $repo --title "RyGT VR quadfix $env:RYGT_TAG" --notes $notes
           }
           if ($LASTEXITCODE) { throw 'Publishing the release failed' }
