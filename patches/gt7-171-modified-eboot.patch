@@ -1,0 +1,168 @@
+diff --git a/loader/GT7Setup.cs b/loader/GT7Setup.cs
+index 265dadf..07d1310 100644
+--- a/loader/GT7Setup.cs
++++ b/loader/GT7Setup.cs
+@@ -796,10 +796,86 @@ namespace RyGT
+             return patch;
+         }
+ 
++        // Local change: a modified 1.71 executable (its hash is unknown) that passed AcceptModified171.
++        internal bool Modified171;
++
++        // Code and constants of 1.71 the RyGT runtime relies on (WideCamera.cpp, libSceNet/Export.cpp), by ELF
++        // address. All must be in place: the patch's addresses mean nothing in another version's layout.
++        static readonly KeyValuePair<long, string>[] Marks171 =
++        {
++            new KeyValuePair<long, string>(0x1e890eb, "c78394e80900398ee33f"),
++            new KeyValuePair<long, string>(0x20a7938, "c74734398ee33f"),
++            new KeyValuePair<long, string>(0x3f4f510, "398ee33f"),
++            new KeyValuePair<long, string>(0x1edf2b8, "c5fa118530f0ffffc5fa119534f0ffff"),
++            new KeyValuePair<long, string>(0x3372ac0, "554889e54157415641554154" + "53"),
++            new KeyValuePair<long, string>(0x2d514f0, "554889e54157415641554154" + "53504c8b2a488975d04d8b65184d85e4"),
++        };
++        // From here on the patch's lines are its own code and data, past the end of the game's.
++        const long Injected171 = 0x4f2ab30;
++
++        static long FileOffset(byte[] elf, long address, int length)
++        {
++            int ph = checked((int)BitConverter.ToUInt64(elf, 0x20));
++            for (int i = 0; i < BitConverter.ToUInt16(elf, 0x38); i++)
++            {
++                int at = ph + i * 56;
++                if (BitConverter.ToUInt32(elf, at) != 1) continue;
++                long start = BitConverter.ToInt64(elf, at + 16), size = BitConverter.ToInt64(elf, at + 32);
++                if (address < start || address + length > start + size) continue;
++                long offset = BitConverter.ToInt64(elf, at + 8) + address - start;
++                return offset >= 0 && offset + length <= elf.Length ? offset : -1;
++            }
++            return -1;
++        }
++
++        /// Accepts a 1.71 executable with other changes than the known ones. Edits elsewhere are kept; where
++        /// both change the same game code, this patch's bytes win. Nothing is written to the source dump.
++        internal void AcceptModified171(byte[] elf, Action<string> log)
++        {
++            string hash = GameLayout.Sha256(elf);
++            if (hash == VerifiedElf || hash == Original171) return;
++            if (Identity() != Stock171)
++                throw new InvalidDataException("A modified GT7 1.71 executable needs the bundled patches\\" + GameLayout.TitleId + ".xml, unchanged.");
++            foreach (var mark in Marks171)
++            {
++                int length = mark.Value.Length / 2;
++                long at = FileOffset(elf, mark.Key, length);
++                if (at < 0 || BitConverter.ToString(elf, (int)at, length).Replace("-", "").ToLowerInvariant() != mark.Value)
++                    throw new InvalidDataException("This executable does not have GT7 1.71's layout (at 0x" + mark.Key.ToString("x") + "). The " + GroupName + " patch can't be applied to it.");
++            }
++            int present = 0;
++            foreach (var write in Writes)
++            {
++                bool same = true;
++                for (int i = 0; i < write.Value.Length; i++)
++                {
++                    long at = FileOffset(elf, write.Key + i, 1);
++                    byte now = at < 0 ? (byte)0 : elf[at];
++                    if (now == write.Value[i]) continue;
++                    same = false;
++                    if (write.Key >= Injected171 && now != 0)
++                        throw new InvalidDataException("This executable has another patch's code at 0x" + (write.Key + i).ToString("x") +
++                            ", where the " + GroupName + " patch puts its own. Use the eboot.bin from before that patch.");
++                }
++                if (same) present++;
++            }
++            // The 1.00 conversion fix (PatchKnownExecutable), only where its two wrong lengths are present.
++            foreach (long[] fix in new[] { new long[] { 0x4d4575c, 0x1fe }, new long[] { 0x4d4578c, 0x200 } })
++            {
++                long at = FileOffset(elf, fix[0] + 12, 4);
++                if (at < 0 || BitConverter.ToInt32(elf, (int)at) != fix[1] + 4) continue;
++                BitConverter.GetBytes((int)fix[1]).CopyTo(elf, (int)at);
++                log("Applied the conversion fix at 0x" + fix[0].ToString("x") + ".");
++            }
++            Modified171 = true;
++            log("Warning: modified GT7 1.71 executable (SHA-256 " + hash + "), not a tested one. " + present + " of " + Writes.Count +
++                " " + GroupName + " lines are already in it; the rest are applied to the converted copy only.");
++        }
++
+         public byte[] ExtendLayout(byte[] elf)
+         {
+             string hash = GameLayout.Sha256(elf);
+-            if (hash != VerifiedElf && hash != Original171)
++            if (hash != VerifiedElf && hash != Original171 && !Modified171)
+                 throw new InvalidDataException("The " + GroupName + " patch is only applied to a verified GT7 1.71 executable. Remove patches\\" + GameLayout.TitleId + ".xml to set up this one.");
+             return Extend(elf, Writes);
+         }
+diff --git a/loader/GT7SetupTests.cs b/loader/GT7SetupTests.cs
+index 8e42d5b..ed91bc2 100644
+--- a/loader/GT7SetupTests.cs
++++ b/loader/GT7SetupTests.cs
+@@ -67,9 +67,59 @@ namespace RyGT
+         static long Field(byte[] elf, int index, int field) { return BitConverter.ToInt64(elf, 64 + index * 56 + field); }
+         // FEAT-GT7-275: use synthetic metadata and headers, never a player's files.
+         // FEAT-GT7-312: run against the exact combined file used by ci/package.py.
++        static byte[] Modified171Elf()
++        {
++            var elf = new byte[0x5500000];
++            new byte[] { 0x7f, (byte)'E', (byte)'L', (byte)'F', 2, 1 }.CopyTo(elf, 0);
++            BitConverter.GetBytes(64L).CopyTo(elf, 0x20);
++            BitConverter.GetBytes((ushort)56).CopyTo(elf, 0x36);
++            BitConverter.GetBytes((ushort)2).CopyTo(elf, 0x38);
++            Header(elf, 0, 1, 0x4000, 0, 0x4f2a000, 0x4f2a000, 0x4000);
++            Header(elf, 1, 1, 0x5400000, 0x5400000, 0x1000, 0x19c0000, 0x4000);
++            Action<long, string> put = (address, hex) =>
++            {
++                for (int i = 0; i < hex.Length / 2; i++) elf[0x4000 + address + i] = Convert.ToByte(hex.Substring(i * 2, 2), 16);
++            };
++            put(0x1e890eb, "c78394e80900398ee33f");
++            put(0x20a7938, "c74734398ee33f");
++            put(0x3f4f510, "398ee33f");
++            put(0x1edf2b8, "c5fa118530f0ffffc5fa119534f0ffff");
++            put(0x3372ac0, "554889e5415741564155415453");
++            put(0x2d514f0, "554889e5415741564155415453504c8b2a488975d04d8b65184d85e4");
++            put(0x4d4575c + 12, "02020000");
++            put(0x4d4578c + 12, "00020000");
++            return elf;
++        }
++
++        static void Modified171Checks(string path)
++        {
++            Action<string> quiet = text => { };
++            var good = Modified171Elf();
++            var patch = OfflinePatch.Load(path);
++            Reject(() => patch.ExtendLayout(good), "Unchecked modified 1.71 extended");
++            patch.AcceptModified171(good, quiet);
++            Check(BitConverter.ToInt32(good, 0x4000 + 0x4d4575c + 12) == 0x1fe &&
++                  BitConverter.ToInt32(good, 0x4000 + 0x4d4578c + 12) == 0x200, "Conversion fix only where needed");
++            var layout = patch.ExtendLayout(good);
++            Check(Field(layout, 0, 32) >= 0x4f2b48e && Field(layout, 1, 32) >= 0x6dcf8e5 - 0x5400000, "Modified 1.71 extended");
++            var wrong = Modified171Elf();
++            wrong[0x4000 + 0x1e890eb] ^= 1;
++            Reject(() => OfflinePatch.Load(path).AcceptModified171(wrong, quiet), "Another layout accepted as 1.71");
++            var foreign = Modified171Elf();
++            BitConverter.GetBytes(0x4f2c000L).CopyTo(foreign, 64 + 32);
++            BitConverter.GetBytes(0x4f2c000L).CopyTo(foreign, 64 + 40);
++            OfflinePatch.Load(path).AcceptModified171((byte[])foreign.Clone(), quiet);
++            foreach (var write in patch.Writes.Where(w => w.Key >= 0x4f2ab30 && w.Key < 0x5000000))
++                write.Value.CopyTo(foreign, 0x4000 + (int)write.Key);
++            OfflinePatch.Load(path).AcceptModified171((byte[])foreign.Clone(), quiet);
++            foreign[0x4000 + 0x4f2ab30] ^= 0xff;
++            Reject(() => OfflinePatch.Load(path).AcceptModified171(foreign, quiet), "Another patch's code overwritten");
++        }
++
+         static void BundledProfiles(string folder)
+         {
+             string path = Path.Combine(folder, "CUSA24769.xml");
++            Modified171Checks(path);
+             var old = OfflinePatch.Load(path);
+             Check(old.Writes.Count == 589 && old.Identity() == OfflinePatch.Stock171, "Bundled 1.71 profile changed");
+             Check(OfflinePatch.Current171("35D20E521BC5447298ED12D073AA2BFD8E7E30F8DCBD9D838D2AF62BECFE0C92", path),
+diff --git a/loader/RyGTLoader.cs b/loader/RyGTLoader.cs
+index f9fe563..6269ba4 100644
+--- a/loader/RyGTLoader.cs
++++ b/loader/RyGTLoader.cs
+@@ -5500,6 +5500,7 @@ namespace RyGT
+                 Log("Applied the verified CUSA24769 1.00 conversion fix.");
+             if (offline != null)
+             {
++                offline.AcceptModified171(elf, Log);
+                 elf = offline.ExtendLayout(elf);
+                 Log("Extended the executable's segments for the " + OfflinePatch.GroupName + " patch.");
+             }
