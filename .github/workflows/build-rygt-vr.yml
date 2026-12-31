@@ -7,6 +7,11 @@ on:
         type: string
         required: false
         default: ''
+      patched_launcher:
+        description: 'Also build RyGTLauncher.exe with patches/*.patch applied'
+        type: boolean
+        required: false
+        default: true
 permissions:
   contents: write
 jobs:
@@ -14,6 +19,8 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 180
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -48,6 +55,41 @@ jobs:
           git clone --depth=1 --branch release-1.1.65 https://github.com/KhronosGroup/OpenXR-SDK C:/openxr
           if ($LASTEXITCODE) { throw 'OpenXR clone failed' }
 
+      # Before the renderer (the long step), so a patch that no longer applies fails within minutes.
+      # A separate worktree keeps the renderer's source in C:/r unpatched.
+      - name: Build the patched launcher
+        if: ${{ inputs.patched_launcher }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $patches = @(Get-ChildItem "$env:GITHUB_WORKSPACE/patches" -Filter *.patch | Sort-Object Name)
+          if (!$patches) { throw 'No patches/*.patch in this repository' }
+          $dir = "C:/out/$env:RYGT_TAG"
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          git -C C:/r worktree add --detach C:/l HEAD
+          if ($LASTEXITCODE) { throw 'Launcher worktree failed' }
+          Set-Location C:/l
+          foreach ($patch in $patches) {
+            # Git on Windows may have checked the patch out with CRLF; RyGT's sources use LF.
+            $file = "$dir/$($patch.Name)"
+            [IO.File]::WriteAllText($file, [IO.File]::ReadAllText($patch.FullName).Replace("`r`n", "`n"))
+            git apply --verbose $file
+            if ($LASTEXITCODE) { throw "$($patch.Name) does not apply to $env:RYGT_TAG. Update the patch, or run with patched_launcher off." }
+          }
+
+          # The checks of the GT7 patch profiles, those of the modified 1.71 executable included.
+          $csc = "$env:WINDIR/Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+          $refs = 'System','System.Core','System.Drawing','System.Windows.Forms','System.Web.Extensions','System.Xml',
+                  'System.IO.Compression','System.IO.Compression.FileSystem','System.Security' | ForEach-Object { "/r:$_.dll" }
+          $sources = @(Get-ChildItem loader/*.cs | Where-Object Name -NotMatch 'Tests\.cs$' | ForEach-Object FullName)
+          & $csc /nologo /target:exe /main:RyGT.GT7SetupTests '/out:C:\l\GT7SetupTests.exe' @refs @sources 'C:\l\loader\GT7SetupTests.cs'
+          if ($LASTEXITCODE) { throw 'Launcher test build failed' }
+          & C:/l/GT7SetupTests.exe --check-profiles C:/l/patches
+          if ($LASTEXITCODE) { throw 'Launcher checks failed' }
+
+          & ./ci/build-windows.ps1 -Target Launcher -Flavor Release
+          Copy-Item C:/l/artifacts/launcher/RyGTLauncher.exe $dir
+
       - name: Build renderer with OpenXR
         shell: pwsh
         run: |
@@ -71,11 +113,16 @@ jobs:
           $dir = "C:/out/$env:RYGT_TAG"
           New-Item -ItemType Directory -Force $dir | Out-Null
           Copy-Item $file $dir
-          @(
+          $lines = @(
             "version: $env:RYGT_TAG"
             "commit: $(git -C C:/r rev-parse HEAD)"
             "sha256: $((Get-FileHash $file -Algorithm SHA256).Hash)"
-          ) | Set-Content "$dir/BUILD-INFO.txt"
+          )
+          if (Test-Path "$dir/RyGTLauncher.exe") {
+            $lines += "launcher sha256: $((Get-FileHash "$dir/RyGTLauncher.exe" -Algorithm SHA256).Hash)"
+            $lines += Get-ChildItem $dir -Filter *.patch | ForEach-Object { "launcher patch: $($_.Name)" }
+          }
+          $lines | Set-Content "$dir/BUILD-INFO.txt"
           Get-Content "$dir/BUILD-INFO.txt"
 
       - uses: actions/upload-artifact@v4
@@ -92,12 +139,15 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $release = "$env:RYGT_TAG-vr"
           $repo = $env:GITHUB_REPOSITORY
-          $files = @("C:/out/$env:RYGT_TAG/libSceVideoOut.prx", "C:/out/$env:RYGT_TAG/BUILD-INFO.txt")
+          $files = @(Get-ChildItem "C:/out/$env:RYGT_TAG" -File | ForEach-Object FullName)
           gh release view $release --repo $repo *> $null
           if ($LASTEXITCODE -eq 0) {
             gh release upload $release @files --repo $repo --clobber
           } else {
             $notes = "libSceVideoOut.prx with VR, built from https://github.com/RyGT-Team/RyGT/tree/$env:RYGT_TAG"
+            if (Test-Path "C:/out/$env:RYGT_TAG/RyGTLauncher.exe") {
+              $notes += ". RyGTLauncher.exe is a modified, unofficial build: the same source with the attached .patch files."
+            }
             gh release create $release @files --repo $repo --title "RyGT VR $env:RYGT_TAG" --notes $notes
           }
           if ($LASTEXITCODE) { throw 'Publishing the release failed' }
