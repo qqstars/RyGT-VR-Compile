@@ -65,13 +65,13 @@ jobs:
           $patches = @(Get-ChildItem "$env:GITHUB_WORKSPACE/patches" -Filter *.patch | Sort-Object Name)
           if (!$patches) { throw 'No patches/*.patch in this repository' }
           $dir = "C:/out/$env:RYGT_TAG"
-          New-Item -ItemType Directory -Force $dir | Out-Null
+          New-Item -ItemType Directory -Force "$dir/source-patches" | Out-Null
           git -C C:/r worktree add --detach C:/l HEAD
           if ($LASTEXITCODE) { throw 'Launcher worktree failed' }
           Set-Location C:/l
           foreach ($patch in $patches) {
             # Git on Windows may have checked the patch out with CRLF; RyGT's sources use LF.
-            $file = "$dir/$($patch.Name)"
+            $file = "$dir/source-patches/$($patch.Name)"
             [IO.File]::WriteAllText($file, [IO.File]::ReadAllText($patch.FullName).Replace("`r`n", "`n"))
             git apply --verbose $file
             if ($LASTEXITCODE) { throw "$($patch.Name) does not apply to $env:RYGT_TAG. Update the patch, or run with patched_launcher off." }
@@ -111,8 +111,9 @@ jobs:
           $file = 'C:/r/artifacts/renderer/libSceVideoOut.prx'
           if (!(Select-String -LiteralPath $file -Pattern 'xrWaitFrame' -SimpleMatch -Quiet)) { throw 'VR code is missing' }
           $dir = "C:/out/$env:RYGT_TAG"
-          New-Item -ItemType Directory -Force $dir | Out-Null
-          Copy-Item $file $dir
+          # Laid out as in the RyGT folder, so the zip can be extracted over it.
+          New-Item -ItemType Directory -Force "$dir/libs" | Out-Null
+          Copy-Item $file "$dir/libs"
           $lines = @(
             "version: $env:RYGT_TAG"
             "commit: $(git -C C:/r rev-parse HEAD)"
@@ -120,7 +121,7 @@ jobs:
           )
           if (Test-Path "$dir/RyGTLauncher.exe") {
             $lines += "launcher sha256: $((Get-FileHash "$dir/RyGTLauncher.exe" -Algorithm SHA256).Hash)"
-            $lines += Get-ChildItem $dir -Filter *.patch | ForEach-Object { "launcher patch: $($_.Name)" }
+            $lines += Get-ChildItem "$dir/source-patches" -Filter *.patch | ForEach-Object { "launcher patch: $($_.Name)" }
           }
           $lines | Set-Content "$dir/BUILD-INFO.txt"
           Get-Content "$dir/BUILD-INFO.txt"
@@ -131,7 +132,7 @@ jobs:
           path: C:/out
           if-no-files-found: error
 
-      - name: Publish to this repository's Releases
+      - name: Pack the zip and publish it to this repository's Releases
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -139,15 +140,18 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $release = "$env:RYGT_TAG-vr"
           $repo = $env:GITHUB_REPOSITORY
-          $files = @(Get-ChildItem "C:/out/$env:RYGT_TAG" -File | ForEach-Object FullName)
+          $dir = "C:/out/$env:RYGT_TAG"
+          $zip = "C:/zip/RyGT-VR-$env:RYGT_TAG.zip"
+          New-Item -ItemType Directory -Force C:/zip | Out-Null
+          Compress-Archive -Path "$dir/*" -DestinationPath $zip -CompressionLevel Optimal -Force
           gh release view $release --repo $repo *> $null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $release @files --repo $repo --clobber
+            gh release upload $release $zip --repo $repo --clobber
           } else {
-            $notes = "libSceVideoOut.prx with VR, built from https://github.com/RyGT-Team/RyGT/tree/$env:RYGT_TAG"
-            if (Test-Path "C:/out/$env:RYGT_TAG/RyGTLauncher.exe") {
-              $notes += ". RyGTLauncher.exe is a modified, unofficial build: the same source with the attached .patch files."
+            $notes = "Extract the zip over your RyGT folder. Built from https://github.com/RyGT-Team/RyGT/tree/$env:RYGT_TAG, with VR in libs/libSceVideoOut.prx."
+            if (Test-Path "$dir/RyGTLauncher.exe") {
+              $notes += " RyGTLauncher.exe is a modified, unofficial build: the same source with the patches in source-patches."
             }
-            gh release create $release @files --repo $repo --title "RyGT VR $env:RYGT_TAG" --notes $notes
+            gh release create $release $zip --repo $repo --title "RyGT VR $env:RYGT_TAG" --notes $notes
           }
           if ($LASTEXITCODE) { throw 'Publishing the release failed' }
