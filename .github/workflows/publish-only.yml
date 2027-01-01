@@ -3,11 +3,19 @@ on:
   workflow_dispatch:
     inputs:
       run_id:
-        description: 'ID of the successful build run'
+        description: 'ID of the build run (the number in its URL: actions/runs/<ID>)'
+        type: string
         required: true
+      artifact:
+        description: 'Artifact name (empty = the only artifact of that run)'
+        type: string
+        required: false
+        default: ''
       tag:
-        description: 'Release tag, e.g. rygt-2026-12-24-vr'
-        required: true
+        description: 'Release tag (empty = from the artifact name, e.g. rygt-2026-12-24-vr)'
+        type: string
+        required: false
+        default: ''
 permissions:
   actions: read
   contents: write
@@ -15,10 +23,66 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     steps:
-      - env:
+      - name: Download the artifact, pack the zip and publish it
+        shell: bash
+        env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ inputs.run_id }}
+          ARTIFACT: ${{ inputs.artifact }}
           TAG: ${{ inputs.tag }}
         run: |
-          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --dir out
-          find out -type f -print0 | xargs -0 sh -c 'gh release create "$TAG" "$@" --repo "$GITHUB_REPOSITORY" --title "$TAG"' _
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          repo="$GITHUB_REPOSITORY"
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]] || fail "run_id must be a number: $RUN_ID"
+
+          # Which artifact: the one named, or the only one of the run.
+          list=$(gh api "repos/$repo/actions/runs/$RUN_ID/artifacts?per_page=100" --jq '.artifacts[] | select(.expired | not) | .name')
+          [ -n "$list" ] || fail "Run $RUN_ID has no artifacts, or they have expired"
+          echo "Artifacts of run $RUN_ID:"; echo "$list"
+          if [ -z "$ARTIFACT" ]; then
+            [ "$(wc -l <<< "$list")" -eq 1 ] || fail "Run $RUN_ID has several artifacts; give the name of one"
+            ARTIFACT="$list"
+          fi
+          grep -Fxq -- "$ARTIFACT" <<< "$list" || fail "Run $RUN_ID has no artifact named $ARTIFACT"
+
+          # rygt-vr-renderer-rygt-2026-12-24 -> version rygt-2026-12-24, release rygt-2026-12-24-vr
+          if [ -z "$TAG" ]; then
+            [[ "$ARTIFACT" == rygt-vr-renderer-* ]] || fail "Cannot tell the release tag from $ARTIFACT; give the tag"
+            TAG="${ARTIFACT#rygt-vr-renderer-}-vr"
+          fi
+          [[ "$TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || fail "Unexpected tag name: $TAG"
+          version="${TAG%-vr}"
+
+          gh run download "$RUN_ID" --repo "$repo" --name "$ARTIFACT" --dir out
+          # The build puts its files in one folder named after the version: pack what is in it.
+          shopt -s nullglob dotglob
+          entries=(out/*)
+          [ "${#entries[@]}" -gt 0 ] || fail "The artifact is empty"
+          dir=out
+          if [ "${#entries[@]}" -eq 1 ] && [ -d "${entries[0]}" ]; then dir="${entries[0]}"; fi
+
+          # Artifacts of older builds are flat: lay them out as in the RyGT folder too.
+          if [ -f "$dir/libSceVideoOut.prx" ]; then
+            mkdir -p "$dir/libs"
+            mv "$dir/libSceVideoOut.prx" "$dir/libs/"
+          fi
+          patches=("$dir"/*.patch)
+          if [ "${#patches[@]}" -gt 0 ]; then
+            mkdir -p "$dir/source-patches"
+            mv -- "${patches[@]}" "$dir/source-patches/"
+          fi
+
+          zip="$PWD/RyGT-VR-$version.zip"
+          (cd "$dir" && zip -r -9 "$zip" .)
+          unzip -l "$zip"
+
+          if gh release view "$TAG" --repo "$repo" > /dev/null 2>&1; then
+            gh release upload "$TAG" "$zip" --repo "$repo" --clobber
+          else
+            notes="Extract the zip over your RyGT folder. Packed from https://github.com/$repo/actions/runs/$RUN_ID."
+            if [ -f "$dir/RyGTLauncher.exe" ]; then
+              notes+=" RyGTLauncher.exe is a modified, unofficial build of https://github.com/RyGT-Team/RyGT with the patches in source-patches."
+            fi
+            gh release create "$TAG" "$zip" --repo "$repo" --title "RyGT VR $version" --notes "$notes"
+          fi
