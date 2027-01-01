@@ -107,6 +107,27 @@ jobs:
           & ./ci/build-windows.ps1 -Target Launcher -Flavor Release
           Copy-Item C:/l/artifacts/launcher/RyGTLauncher.exe $dir
 
+      # GPL-2.0 section 2(a): every file this build changes says so, with the date.
+      - name: Mark the changed files
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $date = git -C $env:GITHUB_WORKSPACE log -1 --format=%cs
+          $trees = @('C:/r') + @(if (Test-Path C:/l) { 'C:/l' })
+          foreach ($tree in $trees) {
+            foreach ($name in git -C $tree diff --name-only --ignore-submodules) {
+              $mark = switch -Regex ($name) {
+                '\.(cpp|h|cs|glsl|comp|frag|vert|cmake\.in)$' { '//'; break }
+                '\.(ps1|cmake)$' { '#'; break }
+                default { $null }
+              }
+              if (!$mark) { continue }
+              $file = "$tree/$name"
+              $text = [IO.File]::ReadAllText($file)
+              [IO.File]::WriteAllText($file, "$mark Modified by $env:GITHUB_REPOSITORY_OWNER, $date (see NOTICE.md in $env:GITHUB_REPOSITORY).`n$text")
+            }
+          }
+
       - name: Build renderer with OpenXR
         shell: pwsh
         run: |
@@ -118,6 +139,9 @@ jobs:
           $text = Get-Content -Raw $script
           if (!$text.Contains($old)) { throw 'Build script changed; cannot add the OpenXR option' }
           Set-Content $script $text.Replace($old, $new)
+          $date = git -C $env:GITHUB_WORKSPACE log -1 --format=%cs
+          $changed = "# Modified by $env:GITHUB_REPOSITORY_OWNER, $date (see NOTICE.md in $env:GITHUB_REPOSITORY).`n"
+          Set-Content $script ($changed + (Get-Content -Raw $script))
           . ./ci/setup-hosted-windows.ps1
           & ./ci/build-windows.ps1 -Target Renderer -Flavor Release
 
@@ -132,6 +156,24 @@ jobs:
           # Laid out as in the RyGT folder, so the zip can be extracted over it.
           New-Item -ItemType Directory -Force "$dir/libs" | Out-Null
           Copy-Item $file "$dir/libs"
+          # GPL-2.0 sections 1 and 3: the licence and the complete source go with the binaries.
+          Copy-Item "$env:GITHUB_WORKSPACE/LICENSE", "$env:GITHUB_WORKSPACE/NOTICE.md" $dir
+          New-Item -ItemType Directory -Force "$dir/licenses", "$dir/source" | Out-Null
+          Copy-Item C:/openxr/LICENSES/MIT.txt "$dir/licenses/OpenXR-SDK-MIT.txt"
+          $list = @(git -C C:/r -c core.quotepath=false ls-files --recurse-submodules | ForEach-Object { "r/$_" })
+          $list += @(git -C C:/openxr -c core.quotepath=false ls-files | ForEach-Object { "openxr/$_" })
+          if (Test-Path C:/l) {
+            $list += @(git -C C:/l diff --name-only --ignore-submodules | ForEach-Object { "l/$_" })
+          }
+          # The workflow is one of the build scripts.
+          New-Item -ItemType Directory -Force C:/build-scripts | Out-Null
+          Copy-Item "$env:GITHUB_WORKSPACE/.github/workflows/build-rygt-vr.yml" C:/build-scripts
+          $list += 'build-scripts/build-rygt-vr.yml'
+          $list = @($list | Where-Object { Test-Path -LiteralPath "C:/$_" -PathType Leaf })
+          [IO.File]::WriteAllLines('C:/source-files.txt', [string[]]$list)
+          tar -czf "$dir/source/RyGT-VR-source-$env:RYGT_TAG.tar.gz" -C C:/ -T C:/source-files.txt
+          if ($LASTEXITCODE) { throw 'Source archive failed' }
+
           $lines = @(
             "version: $env:RYGT_TAG"
             "commit: $(git -C C:/r rev-parse HEAD)"
@@ -161,12 +203,15 @@ jobs:
           $dir = "C:/out/$env:RYGT_TAG"
           $zip = "C:/zip/RyGT-VR-$env:RYGT_TAG.zip"
           New-Item -ItemType Directory -Force C:/zip | Out-Null
+          $source = "C:/zip/RyGT-VR-source-$env:RYGT_TAG.tar.gz"
+          Move-Item "$dir/source/RyGT-VR-source-$env:RYGT_TAG.tar.gz" $source -Force
+          Remove-Item "$dir/source"
           Compress-Archive -Path "$dir/*" -DestinationPath $zip -CompressionLevel Optimal -Force
           gh release view $release --repo $repo *> $null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $release $zip --repo $repo --clobber
+            gh release upload $release $zip $source --repo $repo --clobber
           } else {
-            $notes = "Extract the zip over your RyGT folder. Built from https://github.com/RyGT-Team/RyGT/tree/$env:RYGT_TAG, with VR and GT7's Chinese languages in libs/libSceVideoOut.prx. A modified, unofficial build: the patches are in source-patches."
-            gh release create $release $zip --repo $repo --title "RyGT VR $env:RYGT_TAG" --notes $notes
+            $notes = "Extract the zip over your RyGT folder. Built from https://github.com/RyGT-Team/RyGT/tree/$env:RYGT_TAG, with VR and GT7's Chinese languages in libs/libSceVideoOut.prx. A modified, unofficial build: the patches are in source-patches. GPL-2.0; the complete source is the RyGT-VR-source archive below."
+            gh release create $release $zip $source --repo $repo --title "RyGT VR $env:RYGT_TAG" --notes $notes
           }
           if ($LASTEXITCODE) { throw 'Publishing the release failed' }
