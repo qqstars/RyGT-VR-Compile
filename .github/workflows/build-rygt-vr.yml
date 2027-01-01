@@ -160,18 +160,16 @@ jobs:
           Copy-Item "$env:GITHUB_WORKSPACE/LICENSE", "$env:GITHUB_WORKSPACE/NOTICE.md" $dir
           New-Item -ItemType Directory -Force "$dir/licenses", "$dir/source" | Out-Null
           Copy-Item C:/openxr/LICENSES/MIT.txt "$dir/licenses/OpenXR-SDK-MIT.txt"
-          $list = @(git -C C:/r -c core.quotepath=false ls-files --recurse-submodules | ForEach-Object { "r/$_" })
-          $list += @(git -C C:/openxr -c core.quotepath=false ls-files | ForEach-Object { "openxr/$_" })
-          if (Test-Path C:/l) {
-            $list += @(git -C C:/l diff --name-only --ignore-submodules | ForEach-Object { "l/$_" })
-          }
-          # The workflow is one of the build scripts.
-          New-Item -ItemType Directory -Force C:/build-scripts | Out-Null
-          Copy-Item "$env:GITHUB_WORKSPACE/.github/workflows/build-rygt-vr.yml" C:/build-scripts
-          $list += 'build-scripts/build-rygt-vr.yml'
-          $list = @($list | Where-Object { Test-Path -LiteralPath "C:/$_" -PathType Leaf })
-          [IO.File]::WriteAllLines('C:/source-files.txt', [string[]]$list)
-          tar -czf "$dir/source/RyGT-VR-source-$env:RYGT_TAG.tar.gz" -C C:/ -T C:/source-files.txt
+          # The workflow and the packing script are build scripts too.
+          $pack = @(
+            "$env:GITHUB_WORKSPACE/.github/scripts/pack_source.py"
+            "$dir/source/RyGT-VR-source-$env:RYGT_TAG.tar.gz"
+            'r=C:/r', 'openxr=C:/openxr'
+            '--file', "build-scripts/build-rygt-vr.yml=$env:GITHUB_WORKSPACE/.github/workflows/build-rygt-vr.yml"
+            '--file', "build-scripts/pack_source.py=$env:GITHUB_WORKSPACE/.github/scripts/pack_source.py"
+          )
+          if (Test-Path C:/l) { $pack += '--changed', 'l=C:/l' }
+          python @pack
           if ($LASTEXITCODE) { throw 'Source archive failed' }
 
           $lines = @(
