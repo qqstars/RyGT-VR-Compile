@@ -1,4 +1,133 @@
-diff --git a/renderer/ryty_gpu/ryty_game_patch.cpp b/renderer/ryty_gpu/ryty_game_patch.cpp
+diff --git a/loader/GT7Auto173.cs b/loader/GT7Auto173.cs
+index c5b7cee51..226516cb6 100644
+--- a/loader/GT7Auto173.cs
++++ b/loader/GT7Auto173.cs
+@@ -307,4 +307,54 @@ namespace RyGT
+             return elf;
+         }
+     }
++
++    // Local change: Traditional and Simplified Chinese in the US edition. GT7 has both, but its list of the US
++    // region's languages does not, so it fell back to English. They take the places of Brazilian Portuguese
++    // and Latin American Spanish: the list keeps its length. Only the conversion copy changes, after the
++    // executable's own checks and before its hash is recorded.
++    internal static class Gt7Chinese
++    {
++        const string Before = "US,FR,JP,BP,MS\0", After = "US,FR,JP,TW,CN\0";
++
++        // The text's places in the loadable segments. Extending the layout can leave an unused copy of a
++        // segment elsewhere in the file, which does not count.
++        static System.Collections.Generic.List<int> Find(byte[] elf, string text)
++        {
++            byte[] wanted = System.Text.Encoding.ASCII.GetBytes(text);
++            var found = new System.Collections.Generic.List<int>();
++            int ph = checked((int)BitConverter.ToUInt64(elf, 32));
++            for (int i = 0; i < BitConverter.ToUInt16(elf, 56); i++)
++            {
++                int at = ph + i * 56;
++                if (BitConverter.ToUInt32(elf, at) != 1) continue;
++                long start = BitConverter.ToInt64(elf, at + 8), end = Math.Min(elf.Length, start + BitConverter.ToInt64(elf, at + 32));
++                if (start < 0) continue;
++                for (long p = start; p <= end - wanted.Length; p++)
++                {
++                    p = Array.IndexOf(elf, wanted[0], (int)p, (int)(end - wanted.Length + 1 - p));
++                    if (p < 0) break;
++                    int n = 1;
++                    while (n < wanted.Length && elf[p + n] == wanted[n]) n++;
++                    if (n == wanted.Length && !found.Contains((int)p)) found.Add((int)p);
++                }
++            }
++            return found;
++        }
++
++        /// True when the image was changed. Never fails Set up: without the list the game keeps its languages.
++        internal static bool Enable(byte[] elf, Action<string> log)
++        {
++            var places = Find(elf, Before);
++            if (places.Count != 1)
++            {
++                log(places.Count == 0 && Find(elf, After).Count == 1
++                    ? "Chinese: already in the US language list."
++                    : "Warning: Chinese was not enabled: the US language list was found " + places.Count + " times, not once.");
++                return false;
++            }
++            System.Text.Encoding.ASCII.GetBytes(After).CopyTo(elf, places[0]);
++            log("Chinese: enabled Traditional and Simplified Chinese (in place of Brazilian Portuguese and Latin American Spanish). Choose one under Display > Game language.");
++            return true;
++        }
++    }
+ }
+diff --git a/loader/GT7SetupTests.cs b/loader/GT7SetupTests.cs
+index 8e42d5ba1..6fc608082 100644
+--- a/loader/GT7SetupTests.cs
++++ b/loader/GT7SetupTests.cs
+@@ -677,6 +677,36 @@ namespace RyGT
+             }
+         }
+ 
++        static void ChineseChecks()
++        {
++            Func<byte[]> make = () =>
++            {
++                var elf = new byte[0x3000];
++                new byte[] { 0x7f, (byte)'E', (byte)'L', (byte)'F', 2, 1 }.CopyTo(elf, 0);
++                BitConverter.GetBytes(64L).CopyTo(elf, 0x20);
++                BitConverter.GetBytes((ushort)1).CopyTo(elf, 0x38);
++                Header(elf, 0, 1, 0x1000, 0, 0x1000, 0x1000, 0x1000);
++                return elf;
++            };
++            Action<byte[], int, string> put = (elf, at, text) => Encoding.ASCII.GetBytes(text).CopyTo(elf, at);
++            string before = "US,FR,JP,BP,MS\0", after = "US,FR,JP,TW,CN\0";
++            Action<string> quiet = text => { };
++            var one = make();
++            put(one, 0x1100, "UUS,FR");
++            put(one, 0x1ff1, before);          // the segment's last bytes
++            put(one, 0x2800, before);          // outside every segment: an unused copy
++            var wanted = (byte[])one.Clone();
++            put(wanted, 0x1ff1, after);
++            Check(Gt7Chinese.Enable(one, quiet) && one.SequenceEqual(wanted), "Only the loaded language list changes, in place");
++            Check(!Gt7Chinese.Enable(one, quiet) && one.SequenceEqual(wanted), "A second run changes nothing");
++            var two = make();
++            put(two, 0x1100, before);
++            put(two, 0x1200, before);
++            var same = (byte[])two.Clone();
++            Check(!Gt7Chinese.Enable(two, quiet) && two.SequenceEqual(same), "An ambiguous language list is left alone");
++            Check(!Gt7Chinese.Enable(make(), quiet), "No language list");
++        }
++
+         static void OfflineChecks(string root)
+         {
+             string xml = Path.Combine(root, "offline.xml");
+@@ -814,6 +844,7 @@ namespace RyGT
+                 if (args.Length == 2 && args[0] == "--check-profiles")
+                 {
+                     BundledProfiles(args[1]);
++                    ChineseChecks();
+                     Console.WriteLine("PASS: " + checks + " bundled GT7 profile checks");
+                     return 0;
+                 }
+diff --git a/loader/Gt7Pages.cs b/loader/Gt7Pages.cs
+index 043bbeae4..0f3718105 100644
+--- a/loader/Gt7Pages.cs
++++ b/loader/Gt7Pages.cs
+@@ -1188,10 +1188,16 @@ namespace RyGT
+             if (update173)
+             {
+                 byte[] prepared = Gt7Update173.Load(layout.Get("eboot.bin"), profile173, out sourceHash, Log, Path.Combine(root, "patches"));
++                Gt7Chinese.Enable(prepared, Log);
+                 conversionHash = GameLayout.Sha256(prepared);
+                 File.WriteAllBytes(Path.Combine(work, "eboot.elf"), prepared);
+             }
+-            else Unwrap(layout.Get("eboot.bin"), Path.Combine(work, "eboot.elf"), offline);
++            else
++            {
++                Unwrap(layout.Get("eboot.bin"), Path.Combine(work, "eboot.elf"), offline);
++                byte[] elf171 = File.ReadAllBytes(Path.Combine(work, "eboot.elf"));
++                if (Gt7Chinese.Enable(elf171, Log)) File.WriteAllBytes(Path.Combine(work, "eboot.elf"), elf171);
++            }
+             foreach (var name in new[] { "libc.prx", "libSceFios2.prx" })
+             {
+                 string source = layout.Get("sce_module\\" + name);diff --git a/renderer/ryty_gpu/ryty_game_patch.cpp b/renderer/ryty_gpu/ryty_game_patch.cpp
 index 51530891d..fa8e86fa7 100644
 --- a/renderer/ryty_gpu/ryty_game_patch.cpp
 +++ b/renderer/ryty_gpu/ryty_game_patch.cpp
