@@ -1,0 +1,109 @@
+diff --git a/renderer/ryty_gpu/ryty_vr.cpp b/renderer/ryty_gpu/ryty_vr.cpp
+index 3e0b4c6..f9b8bee 100644
+--- a/renderer/ryty_gpu/ryty_vr.cpp
++++ b/renderer/ryty_gpu/ryty_vr.cpp
+@@ -838,6 +838,15 @@ bool Dither() {
+     }();
+     return on && !Dev("nodither");
+ }
++/// SHADGT_VR_AA_LEVEL: low (default), medium, medium-high or high.
++u32 AaLevel() {
++    static const u32 level = [] {
++        const char* const env = std::getenv("SHADGT_VR_AA_LEVEL");
++        const std::string_view value = env ? env : "";
++        return value == "high" ? 3u : value == "medium-high" ? 4u : value == "medium" ? 2u : 1u;
++    }();
++    return level;
++}
+ struct PostConstants {
+     float sharpen;
+     u32 smooth_edges;
+@@ -849,7 +858,7 @@ PostConstants Post(float dense = 1.0f) {
+     static u32 frame = 0; // the recorder's thread only
+     // Dev words, with the pass on: "sharp0" none, "sharp3" 0.3, "sharp6" 0.6, "sharp10" full.
+     const float amount = Dev("sharp0") ? 0.0f : Dev("sharp3") ? 0.3f : Dev("sharp6") ? 0.6f : Dev("sharp10") ? 1.0f : Sharpen();
+-    return {amount, SmoothEdges() ? 1u : 0u, std::min(SharpenReach(), std::max(dense, 1.0f)), Dither() ? 1.0f / 255.0f : 0.0f, ++frame};
++    return {amount, SmoothEdges() ? AaLevel() : 0u, std::min(SharpenReach(), std::max(dense, 1.0f)), Dither() ? 1.0f / 255.0f : 0.0f, ++frame};
+ }
+ 
+ struct Retired {
+@@ -3113,7 +3122,7 @@ bool SmoothingReady(Picture& picture, u32 width, u32 height) {
+         }
+         device.destroyShaderModule(module);
+         Log(pipeline ? "the eyes' post pass: smoothing %s, sharpening %.2f" : "the eyes' post pass could not be built",
+-            SmoothEdges() ? "on" : "off", Sharpen());
++            SmoothEdges() ? (AaLevel() == 3 ? "high" : AaLevel() == 4 ? "medium-high" : AaLevel() == 2 ? "medium" : "low") : "off", Sharpen());
+     }
+     if (!pipeline) {
+         return false;
+diff --git a/renderer/src/video_core/host_shaders/vr_fxaa.glsl b/renderer/src/video_core/host_shaders/vr_fxaa.glsl
+index 5e4bc66..b5af025 100644
+--- a/renderer/src/video_core/host_shaders/vr_fxaa.glsl
++++ b/renderer/src/video_core/host_shaders/vr_fxaa.glsl
+@@ -22,7 +22,7 @@ vec3 Smoothed(ivec2 at, ivec2 size) {
+     const float high = max(m, max(max(n, s), max(w, e)));
+     const float low = min(m, min(min(n, s), min(w, e)));
+     const float range = high - low;
+-    if (range < max(0.0312, high * 0.125)) {
++    if (range < max(0.0312, high * (smooth_edges == 3u ? 0.063 : smooth_edges == 4u ? 0.09 : 0.125))) {
+         return middle;
+     }
+     const float nw = Lightness(AT(-1, -1)), ne = Lightness(AT(1, -1));
+@@ -45,24 +45,35 @@ vec3 Smoothed(ivec2 at, ivec2 size) {
+     const float enough = 0.25 * max(g_before, g_after);
+     // Follow the edge both ways: the mean of the two pixel lines beside it, until it changes.
+     float end_1 = 0.0, end_2 = 0.0;
+-    int d1 = 1, d2 = 1;
++    float d1 = 1.0, d2 = 1.0;
+     bool done_1 = false, done_2 = false;
+-    for (int i = 1; i <= 12 && !(done_1 && done_2); ++i) {
++    const float reaches[36] = float[](
++        1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0,
++        1.0, 2.5, 4.5, 6.5, 8.5, 10.5, 14.5, 22.5, 0.0, 0.0, 0.0, 0.0,
++        1.0, 2.0, 3.0, 4.0, 5.0, 6.5, 8.5, 10.5, 12.5, 14.5, 18.5, 26.5);
++    const int first = (int(clamp(smooth_edges, 1u, 3u)) - 1) * 12;
++    const int steps = smooth_edges == 2u ? 8 : 12;
++#define PAIR(o) (0.5 * (Lightness(AT((o).x, (o).y)) + Lightness(AT((o).x + across.x, (o).y + across.y))))
++    for (int s = 0; s < steps && !(done_1 && done_2); ++s) {
++        const float reach = reaches[first + s];
++        const ivec2 near = along * int(floor(reach)), far = along * int(ceil(reach));
++        const bool between = fract(reach) > 0.0;
+         if (!done_1) {
+-            const ivec2 p = at - along * i;
+-            end_1 = 0.5 * (Lightness(AT(p.x - at.x, p.y - at.y)) +
+-                           Lightness(AT(p.x - at.x + across.x, p.y - at.y + across.y))) - edge;
+-            d1 = i;
++            end_1 = PAIR(-near);
++            if (between) end_1 = 0.5 * (end_1 + PAIR(-far));
++            end_1 -= edge;
++            d1 = reach;
+             done_1 = abs(end_1) >= enough;
+         }
+         if (!done_2) {
+-            const ivec2 p = at + along * i;
+-            end_2 = 0.5 * (Lightness(AT(p.x - at.x, p.y - at.y)) +
+-                           Lightness(AT(p.x - at.x + across.x, p.y - at.y + across.y))) - edge;
+-            d2 = i;
++            end_2 = PAIR(near);
++            if (between) end_2 = 0.5 * (end_2 + PAIR(far));
++            end_2 -= edge;
++            d2 = reach;
+             done_2 = abs(end_2) >= enough;
+         }
+     }
++#undef PAIR
+     const bool nearer_1 = d1 < d2;
+     const float end = nearer_1 ? end_1 : end_2;
+     // Blended only on the side where the edge's end goes the other way than this pixel.
+diff --git a/renderer/src/video_core/rygt_switches.cpp b/renderer/src/video_core/rygt_switches.cpp
+index bbade5f..c410784 100644
+--- a/renderer/src/video_core/rygt_switches.cpp
++++ b/renderer/src/video_core/rygt_switches.cpp
+@@ -118,6 +118,7 @@ RYGT_SWITCH_EXPORT const char* const RyGT_SwitchDescriptions[] = {
+     "RYGTSW1|SHADGT_VR_JITTER|float|VR|0 (off)|0-2 pixels; 1 = on|GT7 in the headset with SHADGT_VR_GAME_TAA=3: the scene is moved by a sub-pixel jitter each frame, so the game's TAA smooths still edges too (GFX-GT7-366).",
+     "RYGTSW1|SHADGT_VR_SHARPEN|float|VR|0 (off)|0-1|GT7 in the headset: the eyes are sharpened (contrast-adaptive) on their way to the headset, the sharp view's too; not yet judged in the headset (GFX-GT7-365).",
+     "RYGTSW1|SHADGT_VR_SHARP_DENSITY|float|VR|1|1 to 2|The sharp view's pixels to a degree, times what the headset asks for: above 1 the same pixels cover a smaller part around the gaze, and each of the headset's pixels gets more samples (GFX-GT7-432).",
++    "RYGTSW1|SHADGT_VR_AA_LEVEL|choice|VR|low|low; medium; medium-high; high|With SHADGT_VR_AA=1: how far edge smoothing searches, and from medium-high up how faint an edge it takes.",
+     "RYGTSW1|SHADGT_VR_AA|flag|VR|off|1 = on|GT7 in the headset: the eyes' edges are smoothed (FXAA-like) on their way to the headset, the sharp view's too (GFX-GT7-362).",
+     "RYGTSW1|SHADGT_VR_COURSE_TEXTURES|float|VR|600|0 = the game's own way; metres|GT7 in the headset: room for all of a course's textures, and how far away signs, walls and road have them in full size (the game: 150 m, with less than half of the room it needs; GFX-GT7-442)",
+     "RYGTSW1|SHADGT_GT7_PS5_TEXTURES|choice|VR|off|1 = both, d = distance, l = limit|GT7: the course's PS5 texture distance and finest level instead of its PS4 ones; the same values on the tracks seen so far (GFX-GT7-360).",
