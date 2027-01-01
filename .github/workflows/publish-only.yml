@@ -81,8 +81,8 @@ jobs:
             gh release upload "$TAG" "$zip" --repo "$repo" --clobber
           else
             notes="Extract the zip over your RyGT folder. Packed from https://github.com/$repo/actions/runs/$RUN_ID."
-            if [ -f "$dir/RyGTLauncher.exe" ]; then
-              notes+=" RyGTLauncher.exe is a modified, unofficial build of https://github.com/RyGT-Team/RyGT with the patches in source-patches."
+            if [ -d "$dir/source-patches" ]; then
+              notes+=" A modified, unofficial build of https://github.com/RyGT-Team/RyGT: the patches are in source-patches."
             fi
             gh release create "$TAG" "$zip" --repo "$repo" --title "RyGT VR $version" --notes "$notes"
           fi
